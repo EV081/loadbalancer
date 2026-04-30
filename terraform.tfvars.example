@@ -1,0 +1,14 @@
+# Copia este archivo como terraform.tfvars y llena los valores
+
+aws_region       = "us-east-1"
+instance_type    = "t2.micro"
+db_instance_type = "t2.micro"
+
+# MySQL (se configura automáticamente en el contenedor Docker)
+mysql_root_password = "root-password-seguro"
+mysql_user          = "app_user"
+mysql_password      = "app-password-seguro"
+mysql_database      = "usuarios_db"
+
+# CORS
+cors_allowed_origins = "*"
