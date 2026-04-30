@@ -1,0 +1,405 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Infraestructura ms2-productos: 2 instancias de app con Docker Compose,
+  base de datos PostgreSQL, NLB privado y API Gateway.
+
+# ============================================
+# PARAMETROS
+# ============================================
+Parameters:
+  AMIId:
+    Type: AWS::EC2::Image::Id
+    Default: ami-014a5051e34d52b46
+    Description: AMI Ubuntu para las instancias EC2
+
+  InstanceType:
+    Type: String
+    Default: t2.micro
+    AllowedValues: [t2.micro, t3.micro, t3.small, t3.medium]
+    Description: Tipo de instancia para las apps
+
+  DBInstanceType:
+    Type: String
+    Default: t2.micro
+    AllowedValues: [t2.micro, t3.micro, t3.small, t3.medium]
+    Description: Tipo de instancia para la base de datos
+
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+    Description: Par de claves para acceso SSH
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC existente donde se desplegara todo
+
+  SubnetA:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet en AZ-a
+
+  SubnetB:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet en AZ-b
+
+  DBPort:
+    Type: Number
+    Default: 5555
+    Description: Puerto expuesto de PostgreSQL
+
+  DBName:
+    Type: String
+    Default: postgres
+    Description: Nombre de la base de datos
+
+  DBUsername:
+    Type: String
+    Default: postgres
+    Description: Usuario de PostgreSQL
+
+  DBPassword:
+    Type: String
+    Default: "123"
+    NoEcho: true
+    Description: Contraseña de PostgreSQL
+
+  CORSAllowedOrigins:
+    Type: String
+    Default: "*"
+    Description: Origenes CORS permitidos
+
+Resources:
+  # ============================================
+  # SECURITY GROUPS
+  # ============================================
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SG para instancias de app (SSH + puerto 8002)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+        - IpProtocol: tcp
+          FromPort: 8002
+          ToPort: 8002
+          CidrIp: 0.0.0.0/0
+          Description: ms2-productos
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: ms2-productos-ec2-sg
+
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SG para Base de Datos (SSH + PostgreSQL desde apps)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH
+        - IpProtocol: tcp
+          FromPort: !Ref DBPort
+          ToPort: !Ref DBPort
+          SourceSecurityGroupId: !Ref EC2SecurityGroup
+          Description: PostgreSQL desde instancias de app
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: ms2-productos-db-sg
+
+  # ============================================
+  # BASE DE DATOS (EC2 + Docker PostgreSQL)
+  # ============================================
+  DBInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AMIId
+      InstanceType: !Ref DBInstanceType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds:
+        - !Ref DBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: Base de Datos
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -y
+          if ! command -v docker &> /dev/null; then
+            curl -fsSL https://get.docker.com | sh
+          fi
+          systemctl start docker
+          systemctl enable docker
+          mkdir -p /data/postgres
+          docker run -d \
+            --name postgres \
+            --restart always \
+            -p ${DBPort}:5432 \
+            -v /data/postgres:/var/lib/postgresql/data \
+            -e POSTGRES_USER=${DBUsername} \
+            -e POSTGRES_PASSWORD=${DBPassword} \
+            -e POSTGRES_DB=${DBName} \
+            postgres:15
+
+  # ============================================
+  # INSTANCIAS DE APP (x2) con Docker Compose
+  # ============================================
+  AppInstance1:
+    Type: AWS::EC2::Instance
+    DependsOn: DBInstance
+    Properties:
+      ImageId: !Ref AMIId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref SubnetA
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      Tags:
+        - Key: Name
+          Value: ms2-productos-instance-1
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -y
+          if ! command -v docker &> /dev/null; then
+            curl -fsSL https://get.docker.com | sh
+          fi
+          systemctl start docker
+          systemctl enable docker
+          mkdir -p /opt/ms2-productos && cd /opt/ms2-productos
+          cat > .env <<EOF
+          DB_HOST=${DBInstance.PrivateIp}
+          DB_PORT=${DBPort}
+          DB_NAME=${DBName}
+          DB_USERNAME=${DBUsername}
+          DB_PASSWORD=${DBPassword}
+          CORS_ALLOWED_ORIGINS=${CORSAllowedOrigins}
+          GLOBAL_CORS=${CORSAllowedOrigins}
+          EOF
+          cat > compose.yml <<EOF
+          services:
+            ms2-productos:
+              image: vssz01/ms2_productos:latest
+              container_name: ms2-productos
+              restart: unless-stopped
+              ports:
+                - "8002:8080"
+              env_file:
+                - .env
+          EOF
+          docker compose up -d
+
+  AppInstance2:
+    Type: AWS::EC2::Instance
+    DependsOn: DBInstance
+    Properties:
+      ImageId: !Ref AMIId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref SubnetB
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      Tags:
+        - Key: Name
+          Value: ms2-productos-instance-2
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -eux
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -y
+          if ! command -v docker &> /dev/null; then
+            curl -fsSL https://get.docker.com | sh
+          fi
+          systemctl start docker
+          systemctl enable docker
+          mkdir -p /opt/ms2-productos && cd /opt/ms2-productos
+          cat > .env <<EOF
+          DB_HOST=${DBInstance.PrivateIp}
+          DB_PORT=${DBPort}
+          DB_NAME=${DBName}
+          DB_USERNAME=${DBUsername}
+          DB_PASSWORD=${DBPassword}
+          CORS_ALLOWED_ORIGINS=${CORSAllowedOrigins}
+          GLOBAL_CORS=${CORSAllowedOrigins}
+          EOF
+          cat > compose.yml <<EOF
+          services:
+            ms2-productos:
+              image: vssz01/ms2_productos:latest
+              container_name: ms2-productos
+              restart: unless-stopped
+              ports:
+                - "8002:8080"
+              env_file:
+                - .env
+          EOF
+          docker compose up -d
+
+  # ============================================
+  # NETWORK LOAD BALANCER (privado)
+  # ============================================
+  NLB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: ms2-productos-nlb
+      Scheme: internal
+      Type: network
+      Subnets:
+        - !Ref SubnetA
+        - !Ref SubnetB
+      Tags:
+        - Key: Name
+          Value: ms2-productos-nlb
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: ms2-productos-tg
+      Port: 8002
+      Protocol: TCP
+      VpcId: !Ref VpcId
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckPort: traffic-port
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Targets:
+        - Id: !Ref AppInstance1
+          Port: 8002
+        - Id: !Ref AppInstance2
+          Port: 8002
+      Tags:
+        - Key: Name
+          Value: ms2-productos-tg
+
+  NLBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref NLB
+      Port: 80
+      Protocol: TCP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ============================================
+  # API GATEWAY + VPC LINK
+  # ============================================
+  VPCLink:
+    Type: AWS::ApiGateway::VpcLink
+    Properties:
+      Name: ms2-productos-vpc-link
+      TargetArns:
+        - !Ref NLB
+
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: ms2-productos-api
+      Description: API Gateway para microservicio de productos
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  ProxyResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: "{proxy+}"
+
+  ProxyMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ProxyResource
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      RequestParameters:
+        method.request.path.proxy: true
+      Integration:
+        Type: HTTP_PROXY
+        IntegrationHttpMethod: ANY
+        Uri: !Sub "http://${NLB.DNSName}/{proxy}"
+        ConnectionType: VPC_LINK
+        ConnectionId: !Ref VPCLink
+        RequestParameters:
+          integration.request.path.proxy: method.request.path.proxy
+
+  RootMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !GetAtt RestApi.RootResourceId
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      Integration:
+        Type: HTTP_PROXY
+        IntegrationHttpMethod: ANY
+        Uri: !Sub "http://${NLB.DNSName}/"
+        ConnectionType: VPC_LINK
+        ConnectionId: !Ref VPCLink
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - ProxyMethod
+      - RootMethod
+    Properties:
+      RestApiId: !Ref RestApi
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: prod
+
+# ============================================
+# OUTPUTS
+# ============================================
+Outputs:
+  APIGatewayURL:
+    Description: URL base del API Gateway
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+
+  HealthEndpoint:
+    Description: Health check
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod/health"
+
+  ProductosEndpoint:
+    Description: Productos CRUD
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/prod/productos"
+
+  DatabasePrivateIP:
+    Description: IP privada de la BD
+    Value: !GetAtt DBInstance.PrivateIp
+
+  AppInstance1PublicIP:
+    Description: IP publica instancia 1
+    Value: !GetAtt AppInstance1.PublicIp
+
+  AppInstance2PublicIP:
+    Description: IP publica instancia 2
+    Value: !GetAtt AppInstance2.PublicIp
+
+  DatabasePublicIP:
+    Description: IP publica de la Base de Datos
+    Value: !GetAtt DBInstance.PublicIp

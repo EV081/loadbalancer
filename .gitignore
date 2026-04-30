@@ -1,12 +1,2 @@
-# Terraform
-.terraform/
-*.tfstate
-*.tfstate.backup
-*.tfstate.lock.info
-.terraform.lock.hcl
-
-# Variables con secretos
-terraform.tfvars
-
 # OS
 .DS_Store
